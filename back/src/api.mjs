@@ -4,6 +4,7 @@ import cors from "cors";
 import { RSS_SOURCES } from "./config.mjs";
 import { isRefreshing, refreshNews } from "./collector.mjs";
 import { REFRESH_TOKEN } from "./config.mjs";
+import { createTodayQuestionHandler } from "./today-question.mjs";
 
 const SOURCE_BY_ID = new Map(RSS_SOURCES.map((source) => [source.id, source]));
 const VALID_CATEGORIES = new Set(["all", ...RSS_SOURCES.map((source) => source.id)]);
@@ -57,11 +58,12 @@ function refreshAuthorized(req) {
   return token === REFRESH_TOKEN;
 }
 
-export function createApp(db) {
+export function createApp(db, rankingProviders) {
   const app = express();
   app.disable("x-powered-by");
   app.use(cors());
   app.use(express.json({ limit: "64kb" }));
+  app.get("/todayQuestion", createTodayQuestionHandler(rankingProviders));
 
   app.get("/api/health", (_req, res) => {
     try {

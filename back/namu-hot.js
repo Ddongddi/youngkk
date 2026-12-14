@@ -1,8 +1,65 @@
 'use strict';
 
+const http2 = require('node:http2');
 const zlib = require('node:zlib');
 
 const REQUEST_TIMEOUT_MS = 15000;
+
+// 실검 API 요청을 브라우저(Chrome) 요청처럼 보이게 하는 공통 헤더.
+// HTTP/2 헤더 이름은 소문자여야 한다.
+const BROWSER_HEADERS = {
+    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36',
+    'accept-language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+    referer: 'https://namu.wiki/',
+    'sec-fetch-site': 'same-origin',
+    'sec-fetch-mode': 'cors',
+    'sec-fetch-dest': 'empty',
+    'sec-ch-ua': '"Chromium";v="142", "Google Chrome";v="142", "Not_A Brand";v="99"',
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+};
+
+// Cloudflare가 Node 기본 HTTP/1.1(fetch) 요청을 403으로 막아서
+// 브라우저처럼 HTTP/2로 요청한다. :authority/:scheme도 직접 넣어야 통과한다.
+function requestWithBrowserHeaders(url, extraHeaders) {
+    return new Promise((resolve, reject) => {
+        const target = new URL(url);
+        const client = http2.connect(target.origin);
+        let settled = false;
+        let timer;
+
+        function finish(callback, value) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            client.close();
+            callback(value);
+        }
+
+        timer = setTimeout(() => {
+            finish(reject, new Error(`실검 요청 시간 초과: ${url}`));
+        }, REQUEST_TIMEOUT_MS);
+        client.on('error', error => finish(reject, error));
+
+        const request = client.request({
+            ':method': 'GET',
+            ':path': target.pathname + target.search,
+            ':authority': target.host,
+            ':scheme': 'https',
+            ...BROWSER_HEADERS,
+            ...extraHeaders,
+        });
+        let status = 0;
+        const chunks = [];
+        request.on('response', headers => {
+            status = headers[':status'];
+        });
+        request.on('data', chunk => chunks.push(chunk));
+        request.on('error', error => finish(reject, error));
+        request.on('end', () => finish(resolve, { status, body: Buffer.concat(chunks) }));
+        request.end();
+    });
+}
 
 // 웹 실검 응답 복원용 초기 상태.
 // URL, X-Chika, 상태 배열, 메시지 필드 번호는 해당 웹 버전에 의존한다.
@@ -97,15 +154,14 @@ function decodeWebRankings(encrypted) {
 }
 
 async function fetchAppRankings() {
-    const response = await fetch('https://namu.wiki/app-api/ranking', {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-        throw new Error(`실시간 검색어 앱 API 응답 오류: HTTP ${response.status}`);
+    const { status, body } = await requestWithBrowserHeaders(
+        'https://namu.wiki/app-api/ranking',
+        { accept: 'application/json' }
+    );
+    if (status < 200 || status >= 300) {
+        throw new Error(`실시간 검색어 앱 API 응답 오류: HTTP ${status}`);
     }
-    const data = await response.json();
+    const data = JSON.parse(body.toString('utf8'));
     if (!data || !Array.isArray(data.keywords) ||
         !data.keywords.every(item => item && typeof item.keyword === 'string' && item.keyword.trim())) {
         throw new Error('실시간 검색어 앱 API 응답의 keywords 형식이 올바르지 않습니다.');
@@ -114,16 +170,14 @@ async function fetchAppRankings() {
 }
 
 async function fetchWebRankings() {
-    const response = await fetch('https://namu.wiki/i/pMrAS_dc6i2PS3rfE7OrSiONeJcanGgSP2u4ccIQ', {
-        method: 'GET',
-        headers: { 'X-Chika': 'cae232def3d5d1fd0' },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-        throw new Error(`실시간 검색어 웹 API 응답 오류: HTTP ${response.status}`);
+    const { status, body } = await requestWithBrowserHeaders(
+        'https://namu.wiki/i/pMrAS_dc6i2PS3rfE7OrSiONeJcanGgSP2u4ccIQ',
+        { accept: '*/*', 'x-chika': 'cae232def3d5d1fd0' }
+    );
+    if (status < 200 || status >= 300) {
+        throw new Error(`실시간 검색어 웹 API 응답 오류: HTTP ${status}`);
     }
-    const buffer = await response.arrayBuffer();
-    return decodeWebRankings(buffer);
+    return decodeWebRankings(body);
 }
 
 async function fetchNamuRankings() {
@@ -155,9 +209,4 @@ if (require.main === module) {
         });
 }
 
-module.exports = {
-    fetchNamuRankings,
-    fetchAppRankings,
-    fetchWebRankings,
-    decodeWebRankings,
-};
+module.exports = { fetchNamuRankings, fetchAppRankings, fetchWebRankings, decodeWebRankings };
