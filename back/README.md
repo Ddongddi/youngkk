@@ -1,12 +1,12 @@
 
-# SBS News Trend Backend
+# News Trend Backend
 
-SBS 공식 RSS를 수집해 SQLite에 저장하고, 형태소 분석·TF-IDF·급상승 탐지·토픽 군집화 결과를 API로 제공하는 백엔드입니다. `front/`는 건드리지 않습니다.
+SBS와 연합뉴스의 RSS를 수집해 SQLite에 저장하고, 형태소 분석·TF-IDF·급상승 탐지·토픽 군집화 결과를 API로 제공하는 백엔드입니다.
 
 ## 구성
 
 ```text
-RSS 8개
+RSS 9개 (SBS 8개, 연합뉴스 최신기사 1개)
   → Node collector (15분)
   → SQLite (data/sbs-trend.db)
   → Python analytics worker (형태소/TF-IDF/일별 집계/급상승/군집화)
@@ -61,6 +61,7 @@ npm start
 - `SBS_REFRESH_MINUTES` (기본 15): 수집 주기
 - `SBS_DB_PATH` (기본 `data/sbs-trend.db`)
 - `REFRESH_TOKEN`: `/api/refresh` 보호 토큰 (설정 시 `Authorization: Bearer ...` 필요)
+- `YOUTUBE_API_KEY`: `/todayQuestion`의 YouTube 랭킹 조회에 사용합니다. 실행 환경이나 `back/.env`에 설정할 수 있습니다.
 
 수동 수집:
 
@@ -70,12 +71,12 @@ npm run collect
 
 ## 분석 파이프라인
 
-1. **수집**: 8개 RSS를 15분마다 순차 수집합니다. `news_id` 기준 중복 제거, 같은 제목·48시간 이내 재발행은 `duplicate_of`로 표시합니다.
+1. **수집**: RSS 9개를 15분마다 순차 수집합니다. `news_id`로 중복을 제거하고, 같은 매체에서 같은 제목으로 48시간 이내에 재발행된 기사는 `duplicate_of`로 표시합니다. 연합뉴스 기사 ID는 `yna:AKR…` 형식을 사용합니다.
 2. **형태소 분석**: Kiwi로 제목/요약에서 명사(`NNG`, `NNP`, `SL`)를 추출합니다. 사용자 사전과 불용어, 동의어 정규화를 적용합니다.
 3. **TF-IDF**: 최근 30일 corpus 기준 IDF를 계산하고 기사별 상위 10개 키워드를 저장합니다.
 4. **일별 집계**: `article_daily`, `term_daily`, `coverage_daily`를 생성합니다.
 5. **급상승**: 단어 등장 기사 비율을 이전 7일 중앙값/MAD와 비교합니다. 기준선이 부족하거나 커버리지가 불완전하면 점수를 내지 않습니다.
-6. **군집화**: 최근 72시간 기사를 TF-IDF + SVD + Agglomerative Clustering으로 묶고, 기존 토픽과 top-term Jaccard로 연결합니다.
+6. **군집화**: 최근 72시간 기사를 제목에 가중치를 준 TF-IDF와 완전 연결 계층 군집화로 묶습니다. 같은 군집의 기사 쌍은 제목 핵심어를 두 개 이상 공유해야 합니다. 기존 토픽과는 상위 단어의 Jaccard 유사도로 연결합니다.
 
 ## API
 
@@ -87,17 +88,20 @@ npm run collect
 | GET | `/api/news/:newsId` | 기사 상세, 키워드, 소속 토픽 |
 | GET | `/api/coverage?days=14` | 일별 수집 커버리지 |
 | GET | `/api/keywords?date=YYYY-MM-DD&section=all&limit=30` | 일별 키워드/TF-IDF/급상승 점수 |
-| GET | `/api/bursts?date=YYYY-MM-DD&section=all&limit=20` | 급상승 키워드 |
+| GET | `/api/bursts?date=YYYY-MM-DD&section=all&limit=20` | 급상승 점수가 2.5 이상인 키워드 |
 | GET | `/api/trends?days=7&section=all` | 일별 기사량, 성장률, 상위 키워드/토픽, 커버리지 |
 | GET | `/api/topics` | 최신 군집/토픽과 대표 기사 |
+| GET | `/todayQuestion` | 유튜브 인기 영상 태그(`youtubeTags`)와 나무위키 실시간 검색어(`namuTags`) |
 | POST | `/api/refresh` | 수동 수집. `REFRESH_TOKEN`이 설정된 경우 Bearer/x-refresh-token 필요 |
+
+`/api/news?category=yna`로 연합뉴스 최신기사를 조회할 수 있습니다. 이 피드는 매체 단위이며, 전체 키워드·트렌드·토픽 분석에 포함됩니다. 섹션별 분석에는 SBS 섹션 피드를 사용합니다.
 
 ### 커버리지와 성장률
 
 RSS는 과거 전체를 주지 않습니다. 수집을 시작한 뒤 2~4주가 지나야 추세를 신뢰할 수 있습니다.
 
-- `coverage_daily.is_complete = 1`인 날짜만 기준선/성장률에 사용합니다.
-- 완료된 날짜가 5일 미만이면 `/api/trends`의 `growthRate`는 `null`이고 `reason`이 표시됩니다.
+- 전체 급상승 기준선과 성장률은 SBS 및 연합뉴스의 최신기사 피드가 각각 예정된 횟수의 약 85% 이상 성공한 지난 날짜를 사용합니다. 실패하거나 기사가 비어 있는 응답은 성공 횟수에서 제외됩니다.
+- 비교 가능한 날짜가 5일 미만이면 `/api/trends`의 `growth.growthRate`는 `null`입니다. `coverage.comparableDays`가 실제 비교에 사용 가능한 날짜 수입니다. 급상승은 최근 7일 중 비교 가능한 날이 5일 이상 필요합니다.
 - 오늘 데이터는 `partial = 1`로 표시됩니다.
 
 ## SQLite
@@ -119,6 +123,7 @@ RSS는 과거 전체를 주지 않습니다. 수집을 시작한 뒤 2~4주가 �
 - 서버 인스턴스를 2개 이상 띄울 계획이면 SQLite 대신 PostgreSQL을 사용하세요.
 - 백업은 `npm run backup`(SQLite `VACUUM INTO`)을 사용하세요. `data/backups/`에 저장됩니다.
 - RSS 약관상 본문 전체 저장/재배포는 피합니다. 현재는 제목, 링크, 발행일, 섹션/태그와 RSS가 제공하는 짧은 요약(`description`)만 저장하고, 요약은 내부 형태소 분석에만 사용하며 API로 노출하지 않습니다. 서비스로 배포하기 전에 SBS RSS 이용 범위를 확인하세요.
+- 연합뉴스는 RSS 이용 범위를 개인 용도와 비상업적 블로그로 안내합니다. 피드에는 AI 학습·활용 금지 문구도 있으므로 배포나 활용 전에 이용 범위를 확인하세요. [연합뉴스 RSS 안내](https://www.yna.co.kr/rss/index?site=footer_rss) · [최신기사 RSS](https://www.yna.co.kr/rss/news.xml)
 
 ## 테스트
 
@@ -130,7 +135,7 @@ npm run test:node
 
 ## 알려진 한계
 
-- SBS 단일 매체 RSS만 분석합니다. 한국 언론 전체를 대표하지 않습니다.
-- 섹션 피드는 최근 29건, 최신 피드는 최근 101건만 제공합니다. 장기 추세는 수집 이력이 필요합니다.
+- 분석 대상은 SBS와 연합뉴스입니다. 연합뉴스 피드 추가 전의 전체 집계는 SBS 기사만 포함합니다.
+- 피드가 제공하는 최신 기사 수는 제한적입니다. 장기 추세는 수집 이력이 필요합니다.
 - 형태소 분석은 Kiwi 사전에 의존합니다. 신조어/인명은 사용자 사전 보강이 필요합니다.
 - TF-IDF 군집화는 의미 임베딩보다 품질이 낮을 수 있습니다. 데이터가 쌓이면 KoSimCSE/HDBSCAN으로 교체할 수 있습니다.

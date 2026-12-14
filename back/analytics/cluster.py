@@ -5,11 +5,9 @@ Pipeline
 1. The window ends at the latest published article in the database (database
    time, not wall clock) and covers the preceding ``window_hours``.
 2. Non-duplicate articles in that window are turned into token lists from
-   ``article_terms``. A term is repeated ``2 * tf_title + tf_desc`` times, so
-   title terms carry more weight than description terms.
-3. Tokens go through TF-IDF (identity analyzer, because they are pre-tokenized),
-   TruncatedSVD, row L2-normalization, and average-linkage agglomerative
-   clustering with a cosine distance threshold.
+   ``article_terms`` with a higher weight for title terms.
+3. Cluster by cosine distance in the original TF-IDF space using complete
+   linkage. Every pair must also share at least two title terms.
 4. Clusters smaller than ``config.CLUSTER_MIN_SIZE`` are noise and are not
    written. Kept clusters get top terms from mean TF-IDF weights, a centroid,
    and up to three representative articles closest to the centroid.
@@ -29,23 +27,23 @@ from analytics import config, db, topics
 try:
     import numpy as np
     from sklearn.cluster import AgglomerativeClustering
-    from sklearn.decomposition import TruncatedSVD
     from sklearn.feature_extraction.text import TfidfVectorizer
-    from sklearn.preprocessing import normalize
+    from sklearn.metrics.pairwise import cosine_distances
+    from sklearn.preprocessing import MultiLabelBinarizer
 
     SKLEARN_AVAILABLE = True
     SKLEARN_IMPORT_ERROR: str | None = None
 except ImportError as exc:  # pragma: no cover - only runs without sklearn
     np = None  # type: ignore[assignment]
     AgglomerativeClustering = None  # type: ignore[assignment]
-    TruncatedSVD = None  # type: ignore[assignment]
     TfidfVectorizer = None  # type: ignore[assignment]
-    normalize = None  # type: ignore[assignment]
+    cosine_distances = None  # type: ignore[assignment]
+    MultiLabelBinarizer = None  # type: ignore[assignment]
     SKLEARN_AVAILABLE = False
     SKLEARN_IMPORT_ERROR = str(exc)
 
 
-ALGORITHM = "tfidf-svd-agglomerative"
+ALGORITHM = "tfidf-title-complete-linkage"
 CENTROID_TERM_LIMIT = 20
 REPRESENTATIVE_COUNT = 3
 
@@ -95,8 +93,8 @@ def _load_documents(
     con: sqlite3.Connection,
     start_dt: datetime,
     end_dt: datetime,
-) -> tuple[dict[str, str], dict[str, list[str]]]:
-    """Return (news_id -> published_date_kst, news_id -> weighted tokens)."""
+) -> tuple[dict[str, str], dict[str, list[str]], dict[str, set[str]]]:
+    """Return dates, weighted tokens, and distinct title terms by article ID."""
     start_date = _kst_date(start_dt)
     end_date = _kst_date(end_dt)
     rows = con.execute(
@@ -121,6 +119,7 @@ def _load_documents(
             included[news_id] = str(row[2])
 
     docs: dict[str, list[str]] = {}
+    title_terms: dict[str, set[str]] = {}
     for chunk in _chunks(sorted(included)):
         placeholders = ",".join("?" for _ in chunk)
         term_rows = con.execute(
@@ -139,16 +138,17 @@ def _load_documents(
                 continue
             tf_title = max(0, int(term_row[2] or 0))
             tf_desc = max(0, int(term_row[3] or 0))
-            repeats = tf_title * 2 + tf_desc
+            if tf_title and term not in config.CLUSTER_GENERIC_TITLE_TERMS:
+                title_terms.setdefault(news_id, set()).add(term)
+            repeats = tf_title * config.CLUSTER_TITLE_WEIGHT + tf_desc
             if repeats > 0:
                 docs.setdefault(news_id, []).extend([term] * repeats)
 
-    docs = {news_id: tokens for news_id, tokens in docs.items() if tokens}
-    return included, docs
+    return included, docs, title_terms
 
 
 def _vectorize(docs: dict[str, list[str]]):
-    """Build TF-IDF and SVD matrices. Returns None for an empty vocabulary."""
+    """Build an L2-normalized TF-IDF matrix."""
     news_ids = sorted(docs)
     corpus = [docs[news_id] for news_id in news_ids]
     vectorizer = TfidfVectorizer(
@@ -165,42 +165,35 @@ def _vectorize(docs: dict[str, list[str]]):
         raise
 
     feature_terms = [str(term) for term in vectorizer.get_feature_names_out()]
-    n_docs, n_features = matrix.shape
-    n_components = min(
-        config.CLUSTER_SVD_COMPONENTS,
-        n_docs - 1,
-        n_features - 1,
-    )
-    if n_components < 1:
-        return None
-
-    svd = TruncatedSVD(n_components=n_components, random_state=0)
-    reduced = normalize(svd.fit_transform(matrix))
-    return news_ids, matrix, feature_terms, reduced, n_components
+    return news_ids, matrix, feature_terms
 
 
-def _drop_zero_rows(news_ids, matrix, reduced):
+def _drop_zero_rows(news_ids, matrix):
     """Remove rows without a usable TF-IDF signal and count them as noise."""
-    if len(news_ids) == 0:
-        return news_ids, matrix, reduced, 0
-    norms = np.asarray(np.linalg.norm(reduced, axis=1)).ravel()
-    keep = norms > 0
+    keep = np.diff(matrix.indptr) > 0
     removed = int((~keep).sum())
     if removed:
         news_ids = [news_id for news_id, keep_row in zip(news_ids, keep) if keep_row]
         matrix = matrix[keep]
-        reduced = reduced[keep]
-    return news_ids, matrix, reduced, removed
+    return news_ids, matrix, removed
 
 
-def _cluster_labels(reduced):
+def _cluster_labels(news_ids, matrix, title_terms):
+    title_matrix = MultiLabelBinarizer(sparse_output=True).fit_transform(
+        [title_terms.get(news_id, ()) for news_id in news_ids]
+    )
+    shared_terms = title_matrix @ title_matrix.T
+    enough_shared_terms = shared_terms >= config.CLUSTER_MIN_SHARED_TITLE_TERMS
+    distances = cosine_distances(matrix)
+    distances[~enough_shared_terms.toarray()] = 1.0
+    np.fill_diagonal(distances, 0.0)
     model = AgglomerativeClustering(
         n_clusters=None,
         distance_threshold=config.CLUSTER_DISTANCE_THRESHOLD,
-        metric="cosine",
-        linkage="average",
+        metric="precomputed",
+        linkage="complete",
     )
-    return [int(label) for label in model.fit_predict(reduced)]
+    return [int(label) for label in model.fit_predict(distances)]
 
 
 def _build_cluster_info(
@@ -208,7 +201,6 @@ def _build_cluster_info(
     news_ids: list[str],
     matrix,
     feature_terms: list[str],
-    reduced,
     base_noise: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     """Split clusters into kept clusters and noise; return info and noise size."""
@@ -241,12 +233,7 @@ def _build_cluster_info(
             if mean_tfidf[int(index)] > 0
         }
 
-        centroid = np.asarray(reduced[member_indexes].mean(axis=0)).ravel()
-        norm = float(np.linalg.norm(centroid))
-        if norm > 0:
-            similarities = reduced[member_indexes] @ (centroid / norm)
-        else:
-            similarities = np.zeros(len(member_indexes))
+        similarities = matrix[member_indexes] @ (mean_tfidf / np.linalg.norm(mean_tfidf))
         order = np.argsort(-similarities)
         representative_indexes = [
             member_indexes[int(position)]
@@ -462,7 +449,7 @@ def compute_clusters(
     start_dt = end_dt - timedelta(hours=window_hours)
     window_start = _iso_z(start_dt)
     window_end = _iso_z(end_dt)
-    date_by_news, docs = _load_documents(con, start_dt, end_dt)
+    date_by_news, docs, title_terms = _load_documents(con, start_dt, end_dt)
     article_count = len(docs)
 
     if article_count < min_articles or article_count < 2:
@@ -496,12 +483,10 @@ def compute_clusters(
             window_start=window_start,
             window_end=window_end,
         )
-    news_ids, matrix, feature_terms, reduced, n_components = vectorized
+    news_ids, matrix, feature_terms = vectorized
     n_docs, n_features = matrix.shape
 
-    news_ids, matrix, reduced, zero_rows = _drop_zero_rows(
-        news_ids, matrix, reduced
-    )
+    news_ids, matrix, zero_rows = _drop_zero_rows(news_ids, matrix)
     if len(news_ids) < 2:
         return _skipped(
             "empty_vocabulary",
@@ -510,13 +495,12 @@ def compute_clusters(
             window_end=window_end,
         )
 
-    labels = _cluster_labels(reduced)
+    labels = _cluster_labels(news_ids, matrix, title_terms)
     kept, noise = _build_cluster_info(
         labels,
         news_ids,
         matrix,
         feature_terms,
-        reduced,
         base_noise=zero_rows,
     )
 
@@ -525,8 +509,9 @@ def compute_clusters(
         "min_articles": min_articles,
         "tfidf_min_df": config.TFIDF_MIN_DF,
         "tfidf_max_df": config.TFIDF_MAX_DF,
-        "svd_components": int(n_components),
         "cluster_distance_threshold": config.CLUSTER_DISTANCE_THRESHOLD,
+        "title_weight": config.CLUSTER_TITLE_WEIGHT,
+        "min_shared_title_terms": config.CLUSTER_MIN_SHARED_TITLE_TERMS,
         "cluster_min_size": config.CLUSTER_MIN_SIZE,
         "topic_match_jaccard": config.TOPIC_MATCH_JACCARD,
         "topic_top_terms": config.TOPIC_TOP_TERMS,
@@ -534,7 +519,6 @@ def compute_clusters(
     metrics = {
         "documents": int(n_docs),
         "features": int(n_features),
-        "svd_components": int(n_components),
         "cluster_sizes": [info["size"] for info in kept],
     }
     return _write_run(
