@@ -196,6 +196,17 @@ async function fetchNamuRankings() {
     }
 }
 
-export default async function getNamuRankings() {
-    return fetchNamuRankings();
+if (require.main === module) {
+    fetchNamuRankings()
+        .then(keywords => {
+            keywords.forEach((keyword, index) => {
+                console.log(`${index + 1}. ${keyword}`);
+            });
+        })
+        .catch(error => {
+            console.error(error);
+            process.exitCode = 1;
+        });
 }
+
+module.exports = { fetchNamuRankings, fetchAppRankings, fetchWebRankings, decodeWebRankings };

@@ -319,6 +319,27 @@ class TermDailyTest(unittest.TestCase):
         self.assertEqual(row["total_docs"], 10)
         self.assertAlmostEqual(row["burst_score"], 5.0)
 
+    def test_combined_burst_requires_successful_history_for_both_publishers(self) -> None:
+        self.con.execute("INSERT INTO sources VALUES ('yna', 'Yonhap', 'https://example.test/yna', 'latest')")
+        for day in (*self.BASELINE_DATES[:4], self.TARGET_DATE):
+            add_fetches(self.con, day, 96, source_id="yna")
+        add_fetches(self.con, self.BASELINE_DATES[4], 96, errors=96, source_id="yna")
+        self.con.commit()
+
+        daily.compute_term_daily(self.con, self.TARGET_DATE, self.TARGET_DATE)
+        result = term_row(self.con, self.TARGET_DATE, "all", "새이슈")
+        self.assertEqual(result["baseline_days"], 4)
+        self.assertIsNone(result["burst_score"])
+        self.assertEqual(result["is_new"], 0)
+        self.assertEqual(term_row(self.con, self.TARGET_DATE, "politics", "새이슈")["burst_score"], 5.0)
+
+        add_fetches(self.con, self.BASELINE_DATES[5], 96, source_id="yna")
+        self.con.commit()
+        daily.compute_term_daily(self.con, self.TARGET_DATE, self.TARGET_DATE)
+        result = term_row(self.con, self.TARGET_DATE, "all", "새이슈")
+        self.assertEqual(result["baseline_days"], 5)
+        self.assertEqual(result["burst_score"], 5.0)
+
     def test_recompute_is_idempotent(self) -> None:
         query = """
             SELECT date_kst, section_id, term, doc_count, total_docs, share,

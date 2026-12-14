@@ -71,8 +71,18 @@ export function extractNewsId(guid, link) {
       // fall through to hash
     }
   }
-  const basis = String(guid || link || "");
-  return `H${crypto.createHash("sha1").update(basis).digest("hex").slice(0, 16)}`;
+  return `H${hashNewsId(guid || link)}`;
+}
+
+export function extractYonhapNewsId(link) {
+  const url = new URL(link);
+  const match = url.pathname.match(/^\/view\/(AKR\d+)\/?$/i);
+  const articleId = match ? match[1].toUpperCase() : `H${hashNewsId(url.origin + url.pathname)}`;
+  return `yna:${articleId}`;
+}
+
+function hashNewsId(value) {
+  return crypto.createHash("sha1").update(String(value || "")).digest("hex").slice(0, 16);
 }
 
 export function isUsefulTag(tag) {

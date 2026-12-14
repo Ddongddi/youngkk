@@ -266,6 +266,17 @@ def compute_term_daily(con, date_from: str | None = None, date_to: str | None = 
             (baseline_start, date_to),
         )
     }
+    latest_feed_coverage = {
+        row[0]: (bool(row[1]), bool(row[2]))
+        for row in con.execute(
+            """
+            SELECT date_kst, all_latest_feeds_present, is_comparable
+            FROM latest_feed_coverage WHERE date_kst BETWEEN ? AND ?
+            """,
+            (baseline_start, date_to),
+        )
+    }
+    comparable_dates = {date_key for date_key, (_, comparable) in latest_feed_coverage.items() if comparable}
 
     # Term document counts by date: drives both the 'all' aggregate and the
     # rolling 30-day "new term" window.  Counts below MIN_TERM_DOC_COUNT are
@@ -349,6 +360,8 @@ def compute_term_daily(con, date_from: str | None = None, date_to: str | None = 
         payload = []
         new_shares_by_section: dict[str, dict[str, float]] = {}
         new_scores_by_section: dict[str, dict[str, float]] = {}
+        target_present, target_comparable = latest_feed_coverage.get(date_key, (False, False))
+        previous_date = db.add_days(date_key, -1)
 
         for section_id in section_ids:
             total_docs = totals[section_id].get(date_key, 0)
@@ -357,10 +370,12 @@ def compute_term_daily(con, date_from: str | None = None, date_to: str | None = 
                 new_scores_by_section[section_id] = {}
                 continue
 
+            history_dates = comparable_dates if section_id == "all" else complete_dates
+            can_score = section_id != "all" or (target_present if partial else target_comparable)
             valid_baseline_dates = [
                 baseline_date
                 for baseline_date in baseline_dates
-                if baseline_date in complete_dates
+                if can_score and baseline_date in history_dates
                 and totals[section_id].get(baseline_date, 0) > 0
                 and baseline_date in baseline_cache[section_id]
             ]
@@ -368,6 +383,9 @@ def compute_term_daily(con, date_from: str | None = None, date_to: str | None = 
             terms = all_terms if section_id == "all" else section_terms.get(section_id, {})
             new_shares: dict[str, float] = {}
             new_scores: dict[str, float] = {}
+            history_ready = can_score and sum(
+                1 for history_date in history_dates if history_date < date_key
+            ) >= config.MIN_BASELINE_DAYS
 
             for term, doc_count in terms.items():
                 if doc_count < config.MIN_TERM_DOC_COUNT:
@@ -381,10 +399,6 @@ def compute_term_daily(con, date_from: str | None = None, date_to: str | None = 
 
                 # Do not call every term "new" on the first days after a
                 # fresh install; require at least the baseline history first.
-                history_ready = sum(
-                    1 for complete_date in complete_dates
-                    if complete_date < date_key
-                ) >= config.MIN_BASELINE_DAYS
                 is_new = 1 if (
                     history_ready
                     and doc_count >= config.MIN_BURST_DOC_COUNT
@@ -392,7 +406,9 @@ def compute_term_daily(con, date_from: str | None = None, date_to: str | None = 
                 ) else 0
                 previous_score = prev_scores[section_id].get(term)
                 persistent = 1 if (
-                    previous_score is not None
+                    can_score
+                    and (section_id != "all" or previous_date in comparable_dates)
+                    and previous_score is not None
                     and previous_score >= config.PERSISTENCE_THRESHOLD
                 ) else 0
 

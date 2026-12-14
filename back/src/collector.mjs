@@ -5,6 +5,7 @@ import { withTransaction } from "./db.mjs";
 import {
   cleanText,
   extractNewsId,
+  extractYonhapNewsId,
   isUsefulTag,
   kstDateKey,
   normalizeTitle,
@@ -14,12 +15,13 @@ import {
 } from "./util.mjs";
 
 const parser = new Parser();
+const publisherBySource = new Map(RSS_SOURCES.map((source) => [source.id, source.publisher || "sbs"]));
 let refreshPromise = null;
 
 function parseRssItem(item, source) {
   const title = cleanText(item.title);
   const rawLink = item.link || item.guid;
-  const link = rawLink ? safeUrl(rawLink) : null;
+  const link = rawLink ? safeUrl(rawLink, new URL(source.url).origin) : null;
   const published = parseDate(item.isoDate || item.pubDate);
   if (!title || !link || !published) return null;
 
@@ -29,7 +31,7 @@ function parseRssItem(item, source) {
   ).slice(0, 1000);
 
   return {
-    newsId: extractNewsId(guid, link),
+    newsId: source.publisher === "yna" ? extractYonhapNewsId(link) : extractNewsId(guid, link),
     title,
     description: description || null,
     link,
@@ -147,16 +149,18 @@ function persistFeed(db, result, fetchedAt) {
 
 function markSameTitleDuplicates(db) {
   const rows = db.prepare(`
-    SELECT news_id, title_norm, published_at
+    SELECT news_id, source_id, title_norm, published_at
     FROM articles
     WHERE duplicate_of IS NULL AND title_norm IS NOT NULL AND title_norm <> ''
     ORDER BY title_norm, published_at
   `).all();
   const groups = new Map();
   for (const row of rows) {
-    const group = groups.get(row.title_norm) || [];
+    const publisher = publisherBySource.get(row.source_id) || "sbs";
+    const key = `${publisher}:${row.title_norm}`;
+    const group = groups.get(key) || [];
     group.push(row);
-    groups.set(row.title_norm, group);
+    groups.set(key, group);
   }
   const mark = db.prepare(`
     UPDATE articles
@@ -233,7 +237,7 @@ export async function refreshNews(db, { sources = RSS_SOURCES } = {}) {
     const errors = [];
     let fetchedItems = 0;
 
-    // Sequential fetch keeps the load on SBS predictable.
+    // Sequential fetch keeps the load on publishers predictable.
     for (const source of sources) {
       const result = await downloadFeed(source);
       fetchedItems += result.items.length;

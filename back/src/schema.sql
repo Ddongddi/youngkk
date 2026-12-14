@@ -133,6 +133,25 @@ CREATE TABLE IF NOT EXISTS coverage_daily (
   computed_at TEXT NOT NULL
 );
 
+-- The combined trend uses days with successful collection from every publisher's latest feed.
+CREATE VIEW IF NOT EXISTS latest_feed_coverage AS
+WITH successful_fetches AS (
+  SELECT source_id, date(fetched_at, '+9 hours') AS date_kst,
+         COUNT(DISTINCT fetched_at) AS fetch_count
+  FROM feed_fetches
+  WHERE error IS NULL AND item_count > 0
+  GROUP BY source_id, date_kst
+)
+SELECT c.date_kst,
+       MIN(COALESCE(f.fetch_count, 0)) > 0 AS all_latest_feeds_present,
+       c.is_complete = 1 AND MIN(COALESCE(f.fetch_count, 0)) >=
+         MAX(1, CAST(c.expected_fetches * 0.85 AS INTEGER)) AS is_comparable
+FROM coverage_daily c
+CROSS JOIN sources s
+LEFT JOIN successful_fetches f ON f.date_kst = c.date_kst AND f.source_id = s.id
+WHERE s.kind = 'latest'
+GROUP BY c.date_kst;
+
 CREATE TABLE IF NOT EXISTS cluster_runs (
   run_id INTEGER PRIMARY KEY AUTOINCREMENT,
   window_start TEXT NOT NULL,

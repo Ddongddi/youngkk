@@ -110,6 +110,19 @@ def seed(con: sqlite3.Connection, include_outlier: bool = True) -> None:
 
 @unittest.skipUnless(HAS_SKLEARN, "scikit-learn is not installed")
 class ComputeClustersTest(unittest.TestCase):
+    def test_shared_generic_headline_terms_do_not_merge_unrelated_articles(self):
+        con = make_con()
+        self.addCleanup(con.close)
+        seed(con, include_outlier=False)
+        for index, subject in enumerate(("여객", "교부세", "국가예산")):
+            add_article(con, f"unrelated-{index}", END, [("역대", 2, 2), ("최대", 2, 2), (subject, 1, 0)])
+        con.commit()
+
+        stats = cluster.compute_clusters(con, min_articles=3)
+        self.assertEqual(stats["clusters"], 3)
+        self.assertEqual(stats["noise"], 3)
+        self.assertEqual(con.execute("SELECT count(*) FROM cluster_members WHERE news_id LIKE 'unrelated-%'").fetchone()[0], 0)
+
     def test_writes_clusters_topics_members_and_daily_counts(self):
         con = make_con()
         seed(con)

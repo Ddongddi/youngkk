@@ -15,6 +15,7 @@ export const EXPECTED_FETCHES_PER_DAY = Math.floor((24 * 60) / REFRESH_INTERVAL_
 export const REQUEST_TIMEOUT_MS = 15_000;
 export const PORT = Number(process.env.PORT) || 4000;
 export const REFRESH_TOKEN = process.env.REFRESH_TOKEN || "";
+export const MIN_BURST_SCORE = 2.5;
 
 export const RSS_SOURCES = [
   {
@@ -64,6 +65,13 @@ export const RSS_SOURCES = [
     name: "스포츠",
     kind: "section",
     url: "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=09&plink=RSSREADER"
+  },
+  {
+    id: "yna",
+    name: "연합뉴스 최신",
+    kind: "latest",
+    publisher: "yna",
+    url: "https://www.yna.co.kr/rss/news.xml"
   }
 ];
 

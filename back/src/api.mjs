@@ -1,9 +1,9 @@
 
 import express from "express";
 import cors from "cors";
-import { RSS_SOURCES } from "./config.mjs";
+import { MIN_BURST_SCORE, REFRESH_TOKEN, RSS_SOURCES } from "./config.mjs";
 import { isRefreshing, refreshNews } from "./collector.mjs";
-import { REFRESH_TOKEN } from "./config.mjs";
+import { createTodayQuestionHandler } from "./today-question.mjs";
 
 const SOURCE_BY_ID = new Map(RSS_SOURCES.map((source) => [source.id, source]));
 const VALID_CATEGORIES = new Set(["all", ...RSS_SOURCES.map((source) => source.id)]);
@@ -57,11 +57,12 @@ function refreshAuthorized(req) {
   return token === REFRESH_TOKEN;
 }
 
-export function createApp(db) {
+export function createApp(db, rankingProviders) {
   const app = express();
   app.disable("x-powered-by");
   app.use(cors());
   app.use(express.json({ limit: "64kb" }));
+  app.get("/todayQuestion", createTodayQuestionHandler(rankingProviders));
 
   app.get("/api/health", (_req, res) => {
     try {
@@ -233,8 +234,8 @@ export function createApp(db) {
         FROM cluster_members cm
         JOIN clusters c ON c.cluster_id = cm.cluster_id
         LEFT JOIN topics t ON t.topic_id = c.topic_id
-        WHERE cm.news_id = ?
-        ORDER BY c.run_id DESC LIMIT 1
+        WHERE cm.news_id = ? AND c.run_id = (SELECT MAX(run_id) FROM cluster_runs)
+        LIMIT 1
       `).get(newsId);
       res.json({
         newsId: article.news_id,
@@ -322,14 +323,15 @@ export function createApp(db) {
         SELECT term, doc_count, total_docs, share, baseline_share, baseline_days,
                lift, burst_score, is_new, persistent, partial, computed_at
         FROM term_daily
-        WHERE date_kst = ? AND section_id = ? AND burst_score IS NOT NULL
+        WHERE date_kst = ? AND section_id = ? AND burst_score >= ?
         ORDER BY burst_score DESC, doc_count DESC
         LIMIT ?
-      `).all(date, section, limit);
+      `).all(date, section, MIN_BURST_SCORE, limit);
       res.json({
         date,
         section,
         method: "share_median_mad",
+        minBurstScore: MIN_BURST_SCORE,
         count: rows.length,
         bursts: rows.map((row) => ({
           term: row.term,
@@ -366,8 +368,10 @@ export function createApp(db) {
       `).all(section, dateKeys[0], endDate);
       const counts = new Map(countRows.map((row) => [row.date_kst, row.article_count]));
       const coverageRows = db.prepare(`
-        SELECT date_kst, is_complete, fetch_count, expected_fetches, feed_errors, article_count
-        FROM coverage_daily WHERE date_kst BETWEEN ? AND ?
+        SELECT c.date_kst, c.is_complete, c.fetch_count, c.expected_fetches, c.feed_errors,
+               f.is_comparable
+        FROM coverage_daily c LEFT JOIN latest_feed_coverage f ON f.date_kst = c.date_kst
+        WHERE c.date_kst BETWEEN ? AND ?
       `).all(dateKeys[0], endDate);
       const coverageMap = new Map(coverageRows.map((row) => [row.date_kst, row]));
       const dailyTrend = dateKeys.map((date) => ({
@@ -375,6 +379,7 @@ export function createApp(db) {
         count: counts.get(date) || 0,
         coverage: coverageMap.get(date) ? {
           complete: Boolean(coverageMap.get(date).is_complete),
+          comparable: Boolean(section === "all" ? coverageMap.get(date).is_comparable : coverageMap.get(date).is_complete),
           fetches: coverageMap.get(date).fetch_count,
           expectedFetches: coverageMap.get(date).expected_fetches,
           errors: coverageMap.get(date).feed_errors
@@ -382,17 +387,18 @@ export function createApp(db) {
       }));
       const totalArticles = dailyTrend.reduce((sum, day) => sum + day.count, 0);
       const completeDays = dailyTrend.filter((day) => day.coverage?.complete);
+      const comparisonDays = dailyTrend.filter((day) => day.coverage?.comparable);
       let growth = {
         recentDays: 3,
         recentCount: null,
         previousDays: null,
         previousCount: null,
         growthRate: null,
-        reason: "coverage_incomplete"
+        reason: completeDays.length >= 5 ? "publisher_coverage_incomplete" : "coverage_incomplete"
       };
-      if (completeDays.length >= 5) {
-        const recent = completeDays.slice(-3);
-        const previous = completeDays.slice(0, -3);
+      if (comparisonDays.length >= 5) {
+        const recent = comparisonDays.slice(-3);
+        const previous = comparisonDays.slice(0, -3);
         const recentCount = recent.reduce((sum, day) => sum + day.count, 0);
         const previousCount = previous.reduce((sum, day) => sum + day.count, 0);
         const recentAvg = recentCount / recent.length;
@@ -450,6 +456,7 @@ export function createApp(db) {
         section,
         coverage: {
           completeDays: completeDays.length,
+          comparableDays: comparisonDays.length,
           days: days,
           firstCompleteDate: completeDays[0]?.date || null,
           lastCompleteDate: completeDays.at(-1)?.date || null,
