@@ -1,20 +1,34 @@
 {
   "name": "back",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "SBS News RSS collector, SQLite analytics, and trend API",
+  "main": "src/server.mjs",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node src/server.mjs",
+    "dev": "node --watch src/server.mjs",
+    "collect": "node src/collector-cli.mjs",
+    "init-db": "node src/init-db.mjs",
+    "analytics": ".venv\\Scripts\\python.exe analytics/worker.py --loop",
+    "analytics:once": ".venv\\Scripts\\python.exe analytics/worker.py --once",
+    "test:node": "node --test \"tests/*.test.mjs\"",
+    "test:python": ".venv\\Scripts\\python.exe -m unittest discover -s tests -p test_*.py",
+    "test": "npm run test:node && npm run test:python",
+    "backup": ".venv\\Scripts\\python.exe analytics/backup_cli.py"
   },
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "express": "^5.3.0"
+    "cors": "^2.8.6",
+    "express": "^5.3.0",
+    "rss-parser": "^3.13.0"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=24.0.0"
   }
 }
