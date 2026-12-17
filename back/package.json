@@ -2,10 +2,10 @@
   "name": "back",
   "version": "1.0.0",
   "description": "SBS News RSS collector, SQLite analytics, and trend API",
-  "main": "src/server.mjs",
+  "main": "server.ts",
   "scripts": {
-    "start": "node src/server.mjs",
-    "dev": "node --watch src/server.mjs",
+    "start": "node server.ts",
+    "dev": "node --watch server.ts",
     "collect": "node src/collector-cli.mjs",
     "init-db": "node src/init-db.mjs",
     "analytics": ".venv\\Scripts\\python.exe analytics/worker.py --loop",
